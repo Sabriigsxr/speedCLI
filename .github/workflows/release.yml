@@ -1,0 +1,455 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  # ── Determine version (shared by all jobs) ──
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          if [[ "$GIT_REF" == refs/tags/v* ]]; then
+            version="${GIT_REF#refs/tags/v}"
+          else
+            pkg_version=$(node -p "require('./package.json').version")
+            latest_patch=$(git tag --list "v${pkg_version%.*}.*" --sort=-version:refname | head -1 | sed 's/^v//')
+            if [ -z "$latest_patch" ]; then
+              version="$pkg_version"
+            else
+              major_minor="${latest_patch%.*}"
+              patch="${latest_patch##*.}"
+              version="${major_minor}.$((patch + 1))"
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing version: $version"
+
+      - name: Create tag if needed
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag "$TAG"
+          git push origin "$TAG"
+
+  # ── Linux AppImage ──
+  build-linux:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - run: npm ci
+      - name: Smoke test
+        run: xvfb-run -a npm run smoke:test
+
+      - name: Sync package version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: npm version "$VERSION" --no-git-tag-version --allow-same-version
+
+      - name: Build & package
+        run: npm run build && npx electron-builder --config electron-builder.config.cjs --linux --publish never
+
+      - name: Generate checksums
+        run: sha256sum dist/*.AppImage > dist/SHASUMS256-linux.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/*.AppImage
+            dist/SHASUMS256-linux.txt
+
+  # ── Windows NSIS installer ──
+  build-windows:
+    needs: version
+    runs-on: windows-latest
+    if: vars.WINDOWS_SKIP_SIGNED_BUILD != 'true'
+    env:
+      WINDOWS_REQUIRE_CODE_SIGNING: "true"
+      CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+      CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      WINDOWS_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ vars.WINDOWS_TRUSTED_SIGNING_ACCOUNT_NAME }}
+      WINDOWS_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.WINDOWS_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
+      WINDOWS_TRUSTED_SIGNING_ENDPOINT: ${{ vars.WINDOWS_TRUSTED_SIGNING_ENDPOINT }}
+      WINDOWS_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ vars.WINDOWS_TRUSTED_SIGNING_PUBLISHER_NAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - run: npm ci
+      - name: Validate Windows signing configuration
+        shell: pwsh
+        run: |
+          $hasPfxSigning = [bool]$env:CSC_LINK -and [bool]$env:CSC_KEY_PASSWORD
+          $hasTrustedSigning =
+            [bool]$env:WINDOWS_TRUSTED_SIGNING_ACCOUNT_NAME -and
+            [bool]$env:WINDOWS_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME -and
+            [bool]$env:WINDOWS_TRUSTED_SIGNING_ENDPOINT -and
+            [bool]$env:WINDOWS_TRUSTED_SIGNING_PUBLISHER_NAME -and
+            [bool]$env:AZURE_TENANT_ID -and
+            [bool]$env:AZURE_CLIENT_ID -and
+            [bool]$env:AZURE_CLIENT_SECRET
+
+          if ($hasPfxSigning -and $hasTrustedSigning) {
+            throw "Configure exactly one Windows signing method for release builds: either WINDOWS_CSC_LINK/WINDOWS_CSC_KEY_PASSWORD or Azure Trusted Signing credentials and variables."
+          }
+
+          if (-not $hasPfxSigning -and -not $hasTrustedSigning) {
+            throw "Windows release build requires code signing. Configure either WINDOWS_CSC_LINK/WINDOWS_CSC_KEY_PASSWORD or Azure Trusted Signing (AZURE_* plus WINDOWS_TRUSTED_SIGNING_*)."
+          }
+
+      - name: Sync package version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: npm version "$env:VERSION" --no-git-tag-version --allow-same-version
+
+      - name: Build & package
+        run: npm run build && npx electron-builder --config electron-builder.config.cjs --win --publish never
+
+      - name: Verify Windows Authenticode signatures
+        shell: pwsh
+        run: |
+          $files = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+
+          $setupFiles = Get-ChildItem dist -Filter *-setup.exe -File
+          foreach ($file in $setupFiles) {
+            $files.Add($file)
+          }
+
+          if (Test-Path dist\win-unpacked) {
+            $peFiles = Get-ChildItem dist\win-unpacked -Recurse -Include *.exe,*.dll -File
+            foreach ($file in $peFiles) {
+              $files.Add($file)
+            }
+          }
+
+          $uniqueFiles = $files | Sort-Object FullName -Unique
+          if ($uniqueFiles.Count -eq 0) {
+            throw "No Windows PE files were found to verify."
+          }
+
+          $invalidFiles = @()
+          foreach ($file in $uniqueFiles) {
+            $signature = Get-AuthenticodeSignature -FilePath $file.FullName
+            if ($signature.Status -ne 'Valid') {
+              $invalidFiles += "$($file.FullName) [$($signature.Status)]"
+            }
+          }
+
+          if ($invalidFiles.Count -gt 0) {
+            $invalidFiles | ForEach-Object { Write-Host $_ }
+            throw "Unsigned or invalid PE files found in the Windows release artifact."
+          }
+
+      - name: Generate checksums
+        shell: pwsh
+        run: |
+          $setupFiles = Get-ChildItem dist -Filter *-setup.exe -File
+          if ($setupFiles.Count -eq 0) {
+            throw "No Windows setup executables were found in dist."
+          }
+
+          $checksums = foreach ($file in ($setupFiles | Sort-Object Name)) {
+            $hash = Get-FileHash -Algorithm SHA256 -Path $file.FullName
+            "{0} *{1}" -f $hash.Hash.ToLowerInvariant(), $file.Name
+          }
+
+          Set-Content -Path dist\SHASUMS256-win.txt -Value $checksums
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/*-setup.exe
+            dist/SHASUMS256-win.txt
+
+  # ── Windows MSIX for Microsoft Store ──
+  build-windows-store:
+    needs: version
+    runs-on: windows-latest
+    env:
+      BUILD_STORE_MSIX: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - run: npm ci
+
+      - name: Sync package version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: npm version "$env:VERSION" --no-git-tag-version --allow-same-version
+
+      - name: Build & package AppX for Store
+        run: npm run build && npx electron-builder --config electron-builder.config.cjs --win --publish never
+
+      - name: Generate checksums
+        shell: pwsh
+        run: |
+          $appxFiles = Get-ChildItem dist -Filter *.appx -File
+          if ($appxFiles.Count -eq 0) {
+            throw "No AppX packages were found in dist."
+          }
+          $checksums = foreach ($file in ($appxFiles | Sort-Object Name)) {
+            $hash = Get-FileHash -Algorithm SHA256 -Path $file.FullName
+            "{0} *{1}" -f $hash.Hash.ToLowerInvariant(), $file.Name
+          }
+          Set-Content -Path dist\SHASUMS256-win-store.txt -Value $checksums
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-store
+          path: |
+            dist/*.appx
+            dist/SHASUMS256-win-store.txt
+
+  # ── Publish (runs after both platforms succeed) ──
+  publish:
+    needs: [version, build-linux, build-windows, build-windows-store]
+    if: ${{ always() && needs.build-linux.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+          registry-url: https://registry.npmjs.org
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: dist-linux
+
+      - name: Download Windows artifacts
+        if: needs.build-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: dist-windows
+
+      - name: Download Windows Store MSIX
+        if: needs.build-windows-store.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows-store
+          path: dist-windows-store
+
+      - name: Merge checksums
+        run: |
+          cat dist-linux/SHASUMS256-linux.txt > SHASUMS256.txt
+          if [ -d dist-windows ] && [ -f dist-windows/SHASUMS256-win.txt ]; then
+            cat dist-windows/SHASUMS256-win.txt >> SHASUMS256.txt
+          fi
+          if [ -d dist-windows-store ] && [ -f dist-windows-store/SHASUMS256-win-store.txt ]; then
+            cat dist-windows-store/SHASUMS256-win-store.txt >> SHASUMS256.txt
+          fi
+
+      - name: Sync package.json version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: npm version "$VERSION" --no-git-tag-version --allow-same-version
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist-linux/*.AppImage
+            SHASUMS256.txt
+
+      - name: Publish Windows installers to Cloudflare R2
+        if: needs.build-windows.result == 'success'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: true
+          R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ vars.CLOUDFLARE_R2_PUBLIC_BASE_URL }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${R2_ACCOUNT_ID:-}" ] || [ -z "${R2_BUCKET:-}" ]; then
+            echo "Cloudflare R2 is not configured. Set CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_R2_ACCESS_KEY_ID, CLOUDFLARE_R2_SECRET_ACCESS_KEY, CLOUDFLARE_R2_BUCKET, and optionally CLOUDFLARE_R2_PUBLIC_BASE_URL."
+            exit 1
+          fi
+
+          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          version_prefix="downloads/windows/${VERSION}"
+          latest_prefix="downloads/windows/latest"
+
+          shopt -s nullglob
+          windows_files=(dist-windows/*-setup.exe dist-windows/SHASUMS256-win.txt)
+          if [ "${#windows_files[@]}" -eq 0 ]; then
+            echo "No Windows release artifacts found to upload."
+            exit 1
+          fi
+
+          for file in "${windows_files[@]}"; do
+            name="$(basename "$file")"
+            aws s3 cp "$file" "s3://${R2_BUCKET}/${version_prefix}/${name}" --endpoint-url "$endpoint"
+            aws s3 cp "$file" "s3://${R2_BUCKET}/${latest_prefix}/${name}" --endpoint-url "$endpoint"
+          done
+
+          if [ -n "${R2_PUBLIC_BASE_URL:-}" ]; then
+            base_url="${R2_PUBLIC_BASE_URL%/}"
+            {
+              echo "## Cloudflare R2 Uploads (NSIS)"
+              echo
+              echo "Versioned URLs:"
+              for file in "${windows_files[@]}"; do
+                name="$(basename "$file")"
+                echo "- ${base_url}/${version_prefix}/${name}"
+              done
+              echo
+              echo "Latest URLs:"
+              for file in "${windows_files[@]}"; do
+                name="$(basename "$file")"
+                echo "- ${base_url}/${latest_prefix}/${name}"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Publish Windows Store package to Cloudflare R2
+        if: needs.build-windows-store.result == 'success'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: true
+          R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ vars.CLOUDFLARE_R2_PUBLIC_BASE_URL }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${R2_ACCOUNT_ID:-}" ] || [ -z "${R2_BUCKET:-}" ]; then
+            echo "Cloudflare R2 is not configured. Skipping Store package upload."
+            exit 0
+          fi
+
+          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          store_prefix="downloads/windows-store/${VERSION}"
+
+          shopt -s nullglob
+          store_files=(dist-windows-store/*.appx dist-windows-store/SHASUMS256-win-store.txt)
+          if [ "${#store_files[@]}" -eq 0 ]; then
+            echo "No Store AppX artifacts found to upload."
+            exit 0
+          fi
+
+          for file in "${store_files[@]}"; do
+            name="$(basename "$file")"
+            aws s3 cp "$file" "s3://${R2_BUCKET}/${store_prefix}/${name}" --endpoint-url "$endpoint"
+          done
+
+          if [ -n "${R2_PUBLIC_BASE_URL:-}" ]; then
+            base_url="${R2_PUBLIC_BASE_URL%/}"
+            {
+              echo "## Microsoft Store AppX Upload"
+              echo
+              echo "Download the AppX from Partner Center or these URLs:"
+              for file in "${store_files[@]}"; do
+                name="$(basename "$file")"
+                echo "- ${base_url}/${store_prefix}/${name}"
+              done
+              echo
+              echo "Submit the AppX to Microsoft Partner Center for Store signing and distribution."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Verify public Windows release URLs
+        if: needs.build-windows.result == 'success' && vars.CLOUDFLARE_R2_PUBLIC_BASE_URL != ''
+        env:
+          R2_PUBLIC_BASE_URL: ${{ vars.CLOUDFLARE_R2_PUBLIC_BASE_URL }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          base_url="${R2_PUBLIC_BASE_URL%/}"
+          shopt -s nullglob
+          setup_files=(dist-windows/*-setup.exe)
+          checksum_files=(dist-windows/SHASUMS256-win.txt)
+
+          if [ "${#setup_files[@]}" -eq 0 ]; then
+            echo "No Windows setup executables found to verify."
+            exit 1
+          fi
+
+          urls=()
+          for file in "${setup_files[@]}" "${checksum_files[@]}"; do
+            if [ -f "$file" ]; then
+              name="$(basename "$file")"
+              urls+=("${base_url}/downloads/windows/${VERSION}/${name}")
+            fi
+          done
+
+          for url in "${urls[@]}"; do
+            status="$(curl -fsS -o /dev/null -w '%{http_code}' "$url")"
+            if [ "$status" != "200" ]; then
+              echo "Public release URL failed verification: $url ($status)"
+              exit 1
+            fi
+          done
+
+          {
+            echo
+            echo "## Verified Public Windows URLs"
+            echo
+            for url in "${urls[@]}"; do
+              echo "- $url"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
